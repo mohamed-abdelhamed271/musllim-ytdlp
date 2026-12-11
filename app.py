@@ -1,8 +1,11 @@
 import json
 import os
 import subprocess
+import threading
+import time
+import uuid
 
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, send_file
 
 app = Flask(__name__)
 
@@ -12,6 +15,15 @@ AUDIO_CODECS = {
     "m4a": "mp4a", "aac": "aac", "mp3": "mp3", "opus": "opus",
     "ogg": "vorbis", "flac": "flac", "wav": "pcm",
 }
+
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+# Merge jobs: files live under /tmp/jobs, shared on disk so polling works
+# no matter which gunicorn worker answers.
+JOBS_DIR = "/tmp/jobs"
+MAX_DURATION = 1200   # 20 minutes max for a merge
+MAX_FILE_MB = 700      # merged file size cap
+JOB_TTL = 20 * 60      # job files deleted after 20 minutes
 
 
 @app.after_request
@@ -39,6 +51,7 @@ def format_entry(f, info):
     looks_like_media = any(
         s in direct for s in (".mp4", ".webm", ".mov", ".m4v", ".m3u8")
     )
+
     vcodec = f.get("vcodec") or info.get("vcodec")
     if vcodec in (None, "none"):
         if is_audio:
@@ -51,9 +64,11 @@ def format_entry(f, info):
             acodec = AUDIO_CODECS.get(ext)
         elif is_video and looks_like_media:
             acodec = "aac"
+
     height = f.get("height")
     if height is None and is_video and looks_like_media:
         height = info.get("height")
+
     return {
         "url": direct,
         "ext": f.get("ext"),
@@ -68,16 +83,18 @@ def format_entry(f, info):
 def resolve():
     if request.method == "OPTIONS":
         return ("", 204)
+
     data = request.get_json(silent=True) or {}
     url = (data.get("url") or "").strip()
     if not url:
         return jsonify({"error": "missing url"}), 400
     if not (url.startswith("http://") or url.startswith("https://")):
         return jsonify({"error": "invalid url"}), 400
+
     try:
         proc = subprocess.run(
             ["yt-dlp", "--dump-json", "--no-playlist", "--no-warnings",
-             "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+             "--user-agent", UA,
              "--extractor-args", "youtube:player_client=ios,android",
              url],
             capture_output=True, text=True, timeout=120,
@@ -86,22 +103,28 @@ def resolve():
         return jsonify({"error": "yt-dlp timed out"}), 504
     except Exception as exc:
         return jsonify({"error": str(exc)}), 500
+
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "yt-dlp failed").strip()
         return jsonify({"error": err[-500:]}), 502
+
     try:
         info = json.loads(proc.stdout.strip().splitlines()[-1])
     except Exception:
         return jsonify({"error": "could not parse yt-dlp output"}), 502
+
     formats = []
     for f in info.get("formats") or []:
         if not f.get("url"):
             continue
         formats.append(format_entry(f, info))
+
     if not formats and info.get("url"):
         formats.append(format_entry(info, info))
+
     if not formats:
         return jsonify({"error": "no direct formats found"}), 502
+
     return jsonify({
         "title": info.get("title"),
         "thumbnail": info.get("thumbnail"),
@@ -109,5 +132,166 @@ def resolve():
     })
 
 
+# ---------------- merge jobs (1080p with audio) ----------------
+
+def jobs_dir():
+    os.makedirs(JOBS_DIR, exist_ok=True)
+    return JOBS_DIR
+
+
+def job_path(job_id):
+    return os.path.join(JOBS_DIR, job_id + ".json")
+
+
+def write_job(job_id, data):
+    try:
+        with open(job_path(job_id), "w") as f:
+            json.dump(data, f)
+    except OSError:
+        pass
+
+
+def sweep_jobs():
+    try:
+        now = time.time()
+        for name in os.listdir(JOBS_DIR):
+            p = os.path.join(JOBS_DIR, name)
+            try:
+                if now - os.path.getmtime(p) > JOB_TTL:
+                    os.remove(p)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def probe_height(path):
+    try:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=height",
+             "-of", "default=noprint_wrappers=1:nokey=1", path],
+            capture_output=True, text=True, timeout=30,
+        )
+        return int((proc.stdout or "").strip())
+    except Exception:
+        return None
+
+
+def run_merge(job_id, url, height, base_url):
+    out_tmpl = os.path.join(JOBS_DIR, job_id + ".%(ext)s")
+    try:
+        # 1) info first: duration guard + title
+        proc = subprocess.run(
+            ["yt-dlp", "--dump-json", "--no-playlist", "--no-warnings",
+             "--user-agent", UA,
+             "--extractor-args", "youtube:player_client=ios,android",
+             url],
+            capture_output=True, text=True, timeout=90,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "yt-dlp failed").strip()
+            write_job(job_id, {"status": "error", "error": err[-300:]})
+            return
+        try:
+            info = json.loads(proc.stdout.strip().splitlines()[-1])
+        except Exception:
+            write_job(job_id, {"status": "error", "error": "could not parse video info"})
+            return
+        duration = info.get("duration") or 0
+        if duration and duration > MAX_DURATION:
+            write_job(job_id, {"status": "error", "error": "video too long (max 20 minutes)"})
+            return
+        title = info.get("title") or "musllim-video"
+
+        # 2) download best video (<= height) + best audio, merge to mp4
+        fmt = "bv*[height<=%d]+ba/b[height<=%d]" % (height, height)
+        proc2 = subprocess.run(
+            ["yt-dlp", "-f", fmt, "--merge-output-format", "mp4",
+             "-o", out_tmpl, "--no-playlist", "--no-warnings",
+             "--user-agent", UA,
+             "--extractor-args", "youtube:player_client=ios,android",
+             url],
+            capture_output=True, text=True, timeout=600,
+        )
+        if proc2.returncode != 0:
+            err = (proc2.stderr or proc2.stdout or "merge failed").strip()
+            write_job(job_id, {"status": "error", "error": err[-300:]})
+            return
+
+        out_file = os.path.join(JOBS_DIR, job_id + ".mp4")
+        if not os.path.exists(out_file):
+            write_job(job_id, {"status": "error", "error": "merged file not found"})
+            return
+        size = os.path.getsize(out_file)
+        if size > MAX_FILE_MB * 1024 * 1024:
+            try:
+                os.remove(out_file)
+            except OSError:
+                pass
+            write_job(job_id, {"status": "error", "error": "merged file too big"})
+            return
+        actual = probe_height(out_file) or height
+        write_job(job_id, {
+            "status": "done",
+            "url": base_url + "/file/" + job_id + ".mp4",
+            "title": title,
+            "height": actual,
+            "filesize": size,
+        })
+    except subprocess.TimeoutExpired:
+        write_job(job_id, {"status": "error", "error": "merge timed out"})
+    except Exception as exc:
+        write_job(job_id, {"status": "error", "error": str(exc)[:300]})
+
+
+@app.route("/merge", methods=["POST", "OPTIONS"])
+def merge():
+    if request.method == "OPTIONS":
+        return ("", 204)
+
+    data = request.get_json(silent=True) or {}
+    url = (data.get("url") or "").strip()
+    if not url:
+        return jsonify({"error": "missing url"}), 400
+    if not (url.startswith("http://") or url.startswith("https://")):
+        return jsonify({"error": "invalid url"}), 400
+    try:
+        height = int(data.get("height") or 1080)
+    except (TypeError, ValueError):
+        height = 1080
+    height = max(240, min(height, 2160))
+
+    jobs_dir()
+    sweep_jobs()
+    job_id = uuid.uuid4().hex[:16]
+    write_job(job_id, {"status": "working"})
+    base_url = request.host_url.rstrip("/")
+    t = threading.Thread(target=run_merge, args=(job_id, url, height, base_url), daemon=True)
+    t.start()
+    return jsonify({"job": job_id, "status": "working"})
+
+
+@app.route("/job/<job_id>", methods=["GET"])
+def job_status(job_id):
+    if not job_id.isalnum():
+        return jsonify({"error": "bad job id"}), 400
+    p = job_path(job_id)
+    if not os.path.exists(p):
+        return jsonify({"error": "job not found"}), 404
+    return send_file(p, mimetype="application/json")
+
+
+@app.route("/file/<job_id>.mp4", methods=["GET"])
+def job_file(job_id):
+    if not job_id.isalnum():
+        return jsonify({"error": "bad job id"}), 400
+    p = os.path.join(JOBS_DIR, job_id + ".mp4")
+    if not os.path.exists(p):
+        return jsonify({"error": "file not found"}), 404
+    return send_file(p, mimetype="video/mp4", as_attachment=True,
+                     download_name="musllim-video.mp4")
+
+
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000))    )
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
