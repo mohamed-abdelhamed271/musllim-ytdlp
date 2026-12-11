@@ -41,6 +41,41 @@ def ytdlp_cmd():
     c = ensure_cookies()
     return ["yt-dlp", "--cookies", c] if c else ["yt-dlp"]
 
+# Player-client retry chain: YouTube sometimes bot-checks one client but
+# answers another (web_safari HLS formats need no PO token). Try in order.
+PLAYER_CLIENTS = ["ios,android", "web_safari", "tv", "android_vr", "mweb", "web"]
+
+
+def dump_info(url):
+    """Run yt-dlp --dump-json, trying player clients in order until one
+    works. Returns (info_dict, client_used) or (None, error_string)."""
+    last_err = "yt-dlp failed"
+    for client in PLAYER_CLIENTS:
+        try:
+            proc = subprocess.run(
+                ytdlp_cmd() + ["--dump-json", "--no-playlist", "--no-warnings",
+                 "--user-agent", UA,
+                 "--extractor-args", "youtube:player_client=" + client,
+                 url],
+                capture_output=True, text=True, timeout=60,
+            )
+        except subprocess.TimeoutExpired:
+            last_err = "yt-dlp timed out"
+            continue
+        except Exception as exc:
+            last_err = str(exc)
+            continue
+        if proc.returncode != 0:
+            last_err = (proc.stderr or proc.stdout or "yt-dlp failed").strip()
+            continue
+        try:
+            info = json.loads(proc.stdout.strip().splitlines()[-1])
+            return info, client
+        except Exception:
+            last_err = "could not parse yt-dlp output"
+            continue
+    return None, last_err
+
 # Merge jobs: files live under /tmp/jobs, shared on disk so polling works
 # no matter which gunicorn worker answers.
 JOBS_DIR = "/tmp/jobs"
@@ -114,27 +149,9 @@ def resolve():
     if not (url.startswith("http://") or url.startswith("https://")):
         return jsonify({"error": "invalid url"}), 400
 
-    try:
-        proc = subprocess.run(
-            ytdlp_cmd() + ["--dump-json", "--no-playlist", "--no-warnings",
-             "--user-agent", UA,
-             "--extractor-args", "youtube:player_client=ios,android",
-             url],
-            capture_output=True, text=True, timeout=120,
-        )
-    except subprocess.TimeoutExpired:
-        return jsonify({"error": "yt-dlp timed out"}), 504
-    except Exception as exc:
-        return jsonify({"error": str(exc)}), 500
-
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "yt-dlp failed").strip()
-        return jsonify({"error": err[-500:]}), 502
-
-    try:
-        info = json.loads(proc.stdout.strip().splitlines()[-1])
-    except Exception:
-        return jsonify({"error": "could not parse yt-dlp output"}), 502
+    info, client_or_err = dump_info(url)
+    if info is None:
+        return jsonify({"error": client_or_err[-500:]}), 502
 
     formats = []
     for f in info.get("formats") or []:
@@ -151,6 +168,7 @@ def resolve():
     return jsonify({
         "title": info.get("title"),
         "thumbnail": info.get("thumbnail"),
+        "player_client": client_or_err,
         "formats": formats,
     })
 
@@ -204,22 +222,10 @@ def probe_height(path):
 def run_merge(job_id, url, height, base_url):
     out_tmpl = os.path.join(JOBS_DIR, job_id + ".%(ext)s")
     try:
-        # 1) info first: duration guard + title
-        proc = subprocess.run(
-            ytdlp_cmd() + ["--dump-json", "--no-playlist", "--no-warnings",
-             "--user-agent", UA,
-             "--extractor-args", "youtube:player_client=ios,android",
-             url],
-            capture_output=True, text=True, timeout=90,
-        )
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "yt-dlp failed").strip()
-            write_job(job_id, {"status": "error", "error": err[-300:]})
-            return
-        try:
-            info = json.loads(proc.stdout.strip().splitlines()[-1])
-        except Exception:
-            write_job(job_id, {"status": "error", "error": "could not parse video info"})
+        # 1) info first: duration guard + title (tries player clients in order)
+        info, client_or_err = dump_info(url)
+        if info is None:
+            write_job(job_id, {"status": "error", "error": client_or_err[-300:]})
             return
         duration = info.get("duration") or 0
         if duration and duration > MAX_DURATION:
@@ -227,13 +233,14 @@ def run_merge(job_id, url, height, base_url):
             return
         title = info.get("title") or "musllim-video"
 
-        # 2) download best video (<= height) + best audio, merge to mp4
+        # 2) download best video (<= height) + best audio, merge to mp4,
+        #    using the player client that worked for the info step
         fmt = "bv*[height<=%d]+ba/b[height<=%d]" % (height, height)
         proc2 = subprocess.run(
             ytdlp_cmd() + ["-f", fmt, "--merge-output-format", "mp4",
              "-o", out_tmpl, "--no-playlist", "--no-warnings",
              "--user-agent", UA,
-             "--extractor-args", "youtube:player_client=ios,android",
+             "--extractor-args", "youtube:player_client=" + client_or_err,
              url],
             capture_output=True, text=True, timeout=600,
         )
@@ -261,6 +268,7 @@ def run_merge(job_id, url, height, base_url):
             "title": title,
             "height": actual,
             "filesize": size,
+            "player_client": client_or_err,
         })
     except subprocess.TimeoutExpired:
         write_job(job_id, {"status": "error", "error": "merge timed out"})
