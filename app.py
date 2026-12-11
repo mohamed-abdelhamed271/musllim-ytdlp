@@ -58,6 +58,8 @@ def resolve():
             "ext": f.get("ext"),
             "height": f.get("height"),
             "filesize": f.get("filesize") or f.get("filesize_approx"),
+            "vcodec": f.get("vcodec"),
+            "acodec": f.get("acodec"),
         })
     if not formats and info.get("url"):
         formats.append({
@@ -65,6 +67,8 @@ def resolve():
             "ext": info.get("ext"),
             "height": info.get("height"),
             "filesize": info.get("filesize") or info.get("filesize_approx"),
+            "vcodec": info.get("vcodec"),
+            "acodec": info.get("acodec"),
         })
     if not formats:
         return jsonify({"error": "no direct formats found"}), 502
