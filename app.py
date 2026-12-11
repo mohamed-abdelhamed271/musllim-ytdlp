@@ -31,7 +31,10 @@ def resolve():
         return jsonify({"error": "invalid url"}), 400
     try:
         proc = subprocess.run(
-            ["yt-dlp", "--dump-json", "--no-playlist", "--no-warnings", url],
+            ["yt-dlp", "--dump-json", "--no-playlist", "--no-warnings",
+             "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+             "--extractor-args", "youtube:player_client=android",
+             url],
             capture_output=True, text=True, timeout=120,
         )
     except subprocess.TimeoutExpired:
