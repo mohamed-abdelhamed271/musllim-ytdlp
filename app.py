@@ -18,6 +18,29 @@ AUDIO_CODECS = {
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
+# YouTube cookies (signed-in session) come from the YTDLP_COOKIES env var
+# as raw cookies.txt content, set in the Render/Railway dashboards only —
+# NEVER in the repo. Written to /tmp/cookies.txt before each yt-dlp call.
+COOKIES_ENV = "YTDLP_COOKIES"
+COOKIES_FILE = "/tmp/cookies.txt"
+
+
+def ensure_cookies():
+    content = os.environ.get(COOKIES_ENV)
+    if not content:
+        return None
+    try:
+        with open(COOKIES_FILE, "w") as f:
+            f.write(content if content.endswith("\n") else content + "\n")
+        return COOKIES_FILE
+    except OSError:
+        return None
+
+
+def ytdlp_cmd():
+    c = ensure_cookies()
+    return ["yt-dlp", "--cookies", c] if c else ["yt-dlp"]
+
 # Merge jobs: files live under /tmp/jobs, shared on disk so polling works
 # no matter which gunicorn worker answers.
 JOBS_DIR = "/tmp/jobs"
@@ -93,7 +116,7 @@ def resolve():
 
     try:
         proc = subprocess.run(
-            ["yt-dlp", "--dump-json", "--no-playlist", "--no-warnings",
+            ytdlp_cmd() + ["--dump-json", "--no-playlist", "--no-warnings",
              "--user-agent", UA,
              "--extractor-args", "youtube:player_client=ios,android",
              url],
@@ -183,7 +206,7 @@ def run_merge(job_id, url, height, base_url):
     try:
         # 1) info first: duration guard + title
         proc = subprocess.run(
-            ["yt-dlp", "--dump-json", "--no-playlist", "--no-warnings",
+            ytdlp_cmd() + ["--dump-json", "--no-playlist", "--no-warnings",
              "--user-agent", UA,
              "--extractor-args", "youtube:player_client=ios,android",
              url],
@@ -207,7 +230,7 @@ def run_merge(job_id, url, height, base_url):
         # 2) download best video (<= height) + best audio, merge to mp4
         fmt = "bv*[height<=%d]+ba/b[height<=%d]" % (height, height)
         proc2 = subprocess.run(
-            ["yt-dlp", "-f", fmt, "--merge-output-format", "mp4",
+            ytdlp_cmd() + ["-f", fmt, "--merge-output-format", "mp4",
              "-o", out_tmpl, "--no-playlist", "--no-warnings",
              "--user-agent", UA,
              "--extractor-args", "youtube:player_client=ios,android",
