@@ -5,6 +5,13 @@ from flask import Flask, jsonify, request
 
 app = Flask(__name__)
 
+VIDEO_EXTS = ("mp4", "webm", "mov", "m4v", "mkv")
+AUDIO_EXTS = ("m4a", "mp3", "opus", "ogg", "wav", "flac", "aac")
+AUDIO_CODECS = {
+    "m4a": "mp4a", "aac": "aac", "mp3": "mp3", "opus": "opus",
+    "ogg": "vorbis", "flac": "flac", "wav": "pcm",
+}
+
 
 @app.after_request
 def add_cors(response):
@@ -17,6 +24,43 @@ def add_cors(response):
 @app.route("/", methods=["GET"])
 def index():
     return jsonify({"ok": True, "service": "musllim-ytdlp"})
+
+
+def format_entry(f, info):
+    """One format for /resolve. yt-dlp often leaves vcodec/acodec/height
+    empty for sites like Xnxx, but the site's picker classifies formats
+    by those fields, so fill them in from the video itself, then from
+    the file extension and URL shape (direct file or HLS playlist)."""
+    direct = f.get("url")
+    ext = (f.get("ext") or "").lower()
+    is_audio = ext in AUDIO_EXTS
+    is_video = ext in VIDEO_EXTS
+    looks_like_media = any(
+        s in direct for s in (".mp4", ".webm", ".mov", ".m4v", ".m3u8")
+    )
+    vcodec = f.get("vcodec") or info.get("vcodec")
+    if vcodec in (None, "none"):
+        if is_audio:
+            vcodec = "none"
+        elif is_video and looks_like_media:
+            vcodec = "h264"
+    acodec = f.get("acodec") or info.get("acodec")
+    if acodec in (None, "none"):
+        if is_audio:
+            acodec = AUDIO_CODECS.get(ext)
+        elif is_video and looks_like_media:
+            acodec = "aac"
+    height = f.get("height")
+    if height is None and is_video and looks_like_media:
+        height = info.get("height")
+    return {
+        "url": direct,
+        "ext": f.get("ext"),
+        "height": height,
+        "filesize": f.get("filesize") or f.get("filesize_approx"),
+        "vcodec": vcodec,
+        "acodec": acodec,
+    }
 
 
 @app.route("/resolve", methods=["POST", "OPTIONS"])
@@ -50,26 +94,11 @@ def resolve():
         return jsonify({"error": "could not parse yt-dlp output"}), 502
     formats = []
     for f in info.get("formats") or []:
-        direct = f.get("url")
-        if not direct:
+        if not f.get("url"):
             continue
-        formats.append({
-            "url": direct,
-            "ext": f.get("ext"),
-            "height": f.get("height"),
-            "filesize": f.get("filesize") or f.get("filesize_approx"),
-            "vcodec": f.get("vcodec"),
-            "acodec": f.get("acodec"),
-        })
+        formats.append(format_entry(f, info))
     if not formats and info.get("url"):
-        formats.append({
-            "url": info.get("url"),
-            "ext": info.get("ext"),
-            "height": info.get("height"),
-            "filesize": info.get("filesize") or info.get("filesize_approx"),
-            "vcodec": info.get("vcodec"),
-            "acodec": info.get("acodec"),
-        })
+        formats.append(format_entry(info, info))
     if not formats:
         return jsonify({"error": "no direct formats found"}), 502
     return jsonify({
