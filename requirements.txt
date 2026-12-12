@@ -1,3 +1,4 @@
 flask
 yt-dlp
 gunicorn
+bgutil-ytdlp-pot-provider==2.0.2
