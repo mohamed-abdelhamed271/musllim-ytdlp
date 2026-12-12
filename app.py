@@ -42,15 +42,8 @@ def ytdlp_cmd():
     return ["yt-dlp", "--cookies", c] if c else ["yt-dlp"]
 
 # Player-client retry chain: YouTube sometimes bot-checks one client but
-# answers another. PO-token-friendly clients first (mweb/web_safari/tv),
-# then the mobile clients that only give 360p combined formats.
-PLAYER_CLIENTS = ["mweb", "web_safari", "tv", "ios,android", "android_vr", "web"]
-
-# bgutil PO-token provider (script option, built into the Docker image):
-# generates proof-of-origin tokens so YouTube serves full formats and
-# stops 403ing the actual download.
-POT_ARGS = ["--extractor-args",
-            "youtubepot-bgutilscript:server_home=/opt/bgutil-ytdlp-pot-provider/server"]
+# answers another (web_safari HLS formats need no PO token). Try in order.
+PLAYER_CLIENTS = ["ios,android", "web_safari", "tv", "android_vr", "mweb", "web"]
 
 
 def dump_info(url):
@@ -60,11 +53,11 @@ def dump_info(url):
     for client in PLAYER_CLIENTS:
         try:
             proc = subprocess.run(
-                ytdlp_cmd() + POT_ARGS + ["--dump-json", "--no-playlist", "--no-warnings",
+                ytdlp_cmd() + ["--dump-json", "--no-playlist", "--no-warnings",
                  "--user-agent", UA,
                  "--extractor-args", "youtube:player_client=" + client,
                  url],
-                capture_output=True, text=True, timeout=90,
+                capture_output=True, text=True, timeout=60,
             )
         except subprocess.TimeoutExpired:
             last_err = "yt-dlp timed out"
@@ -244,7 +237,7 @@ def run_merge(job_id, url, height, base_url):
         #    using the player client that worked for the info step
         fmt = "bv*[height<=%d]+ba/b[height<=%d]" % (height, height)
         proc2 = subprocess.run(
-            ytdlp_cmd() + POT_ARGS + ["-f", fmt, "--merge-output-format", "mp4",
+            ytdlp_cmd() + ["-f", fmt, "--merge-output-format", "mp4",
              "-o", out_tmpl, "--no-playlist", "--no-warnings",
              "--user-agent", UA,
              "--extractor-args", "youtube:player_client=" + client_or_err,
