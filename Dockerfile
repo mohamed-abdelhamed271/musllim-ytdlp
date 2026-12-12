@@ -7,8 +7,6 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-RUN git clone --single-branch --branch 2.0.2 --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /opt/bgutil-ytdlp-pot-provider && cd /opt/bgutil-ytdlp-pot-provider/server && npm ci && npx tsc
-
 COPY . .
 
 EXPOSE 10000
