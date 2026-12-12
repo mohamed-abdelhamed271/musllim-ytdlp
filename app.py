@@ -41,9 +41,16 @@ def ytdlp_cmd():
     c = ensure_cookies()
     return ["yt-dlp", "--cookies", c] if c else ["yt-dlp"]
 
-# Player-client retry chain: YouTube sometimes bot-checks one client but
-# answers another (web_safari HLS formats need no PO token). Try in order.
-PLAYER_CLIENTS = ["ios,android", "web_safari", "tv", "android_vr", "mweb", "web"]
+# Player-client retry chain: yt-dlp defaults first (tv_samsung/visionos/web
+# in current yt-dlp), then the other clients in order. None = defaults.
+PLAYER_CLIENTS = [None, "tv_samsung", "visionos", "mweb", "web_safari",
+                  "tv", "ios,android", "android_vr", "web"]
+
+# bgutil PO-token provider (HTTP sidecar on 127.0.0.1:4416, started by the
+# Docker CMD): generates proof-of-origin tokens so YouTube serves full
+# formats and stops 403ing the actual download.
+POT_ARGS = ["--extractor-args",
+            "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416"]
 
 
 def dump_info(url):
@@ -51,14 +58,13 @@ def dump_info(url):
     works. Returns (info_dict, client_used) or (None, error_string)."""
     last_err = "yt-dlp failed"
     for client in PLAYER_CLIENTS:
+        args = ytdlp_cmd() + POT_ARGS + ["--dump-json", "--no-playlist",
+                "--no-warnings", "--user-agent", UA]
+        if client:
+            args += ["--extractor-args", "youtube:player_client=" + client]
+        args.append(url)
         try:
-            proc = subprocess.run(
-                ytdlp_cmd() + ["--dump-json", "--no-playlist", "--no-warnings",
-                 "--user-agent", UA,
-                 "--extractor-args", "youtube:player_client=" + client,
-                 url],
-                capture_output=True, text=True, timeout=60,
-            )
+            proc = subprocess.run(args, capture_output=True, text=True, timeout=90)
         except subprocess.TimeoutExpired:
             last_err = "yt-dlp timed out"
             continue
@@ -70,7 +76,7 @@ def dump_info(url):
             continue
         try:
             info = json.loads(proc.stdout.strip().splitlines()[-1])
-            return info, client
+            return info, client or "default"
         except Exception:
             last_err = "could not parse yt-dlp output"
             continue
@@ -236,14 +242,15 @@ def run_merge(job_id, url, height, base_url):
         # 2) download best video (<= height) + best audio, merge to mp4,
         #    using the player client that worked for the info step
         fmt = "bv*[height<=%d]+ba/b[height<=%d]" % (height, height)
-        proc2 = subprocess.run(
-            ytdlp_cmd() + ["-f", fmt, "--merge-output-format", "mp4",
-             "-o", out_tmpl, "--no-playlist", "--no-warnings",
-             "--user-agent", UA,
-             "--extractor-args", "youtube:player_client=" + client_or_err,
-             url],
-            capture_output=True, text=True, timeout=600,
-        )
+        dl_args = ytdlp_cmd() + POT_ARGS + ["-f", fmt,
+                   "--merge-output-format", "mp4", "-o", out_tmpl,
+                   "--no-playlist", "--no-warnings", "--user-agent", UA]
+        if client_or_err != "default":
+            dl_args += ["--extractor-args",
+                        "youtube:player_client=" + client_or_err]
+        dl_args.append(url)
+        proc2 = subprocess.run(dl_args, capture_output=True, text=True,
+                               timeout=600)
         if proc2.returncode != 0:
             err = (proc2.stderr or proc2.stdout or "merge failed").strip()
             write_job(job_id, {"status": "error", "error": err[-300:]})
