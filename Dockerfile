@@ -21,4 +21,4 @@ COPY . .
 
 EXPOSE 10000
 
-CMD ["sh", "-c", "node /opt/bgutil-ytdlp-pot-provider/server/build/main.js --port 4416 & exec gunicorn --bind 0.0.0.0:${PORT:-10000} app:app"]
+CMD ["sh", "-c", "node /opt/bgutil-ytdlp-pot-provider/server/build/main.js --port 4416 & exec gunicorn --bind 0.0.0.0:${PORT:-10000} --timeout 180 app:app"]
